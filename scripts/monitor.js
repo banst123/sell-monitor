@@ -80,24 +80,14 @@ function isWithinTwoDays(dateString) {
   return diffDays <= 2;
 }
 
-function sendTelegramMessage(text) {
+function tgRequest(method, bodyObj) {
   return new Promise((resolve) => {
-    if (!TELEGRAM_TOKEN || !TELEGRAM_CHAT_ID) {
-      console.log('[TELEGRAM SKIPPED] 토큰 또는 Chat ID 미설정');
-      console.log(text);
-      return resolve();
-    }
+    if (!TELEGRAM_TOKEN) return resolve(null);
 
-    const payload = JSON.stringify({
-      chat_id: TELEGRAM_CHAT_ID,
-      text: text,
-      parse_mode: 'Markdown',
-      disable_web_page_preview: true
-    });
-
+    const payload = JSON.stringify(bodyObj || {});
     const options = {
       hostname: 'api.telegram.org',
-      path: `/bot${TELEGRAM_TOKEN}/sendMessage`,
+      path: `/bot${TELEGRAM_TOKEN}/${method}`,
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -105,14 +95,129 @@ function sendTelegramMessage(text) {
       }
     };
 
-    const req = https.request(options, () => resolve());
+    const req = https.request(options, (res) => {
+      let raw = '';
+      res.on('data', (chunk) => { raw += chunk; });
+      res.on('end', () => {
+        try {
+          resolve(JSON.parse(raw));
+        } catch {
+          resolve(null);
+        }
+      });
+    });
     req.on('error', (e) => {
-      console.error('[TELEGRAM ERROR]', e.message);
-      resolve();
+      console.error(`[TELEGRAM ERROR:${method}]`, e.message);
+      resolve(null);
+    });
+    req.setTimeout(12000, () => {
+      req.destroy();
+      resolve(null);
     });
     req.write(payload);
     req.end();
   });
+}
+
+async function sendTelegramMessage(text, extra = {}) {
+  if (!TELEGRAM_TOKEN || !TELEGRAM_CHAT_ID) {
+    console.log('[TELEGRAM SKIPPED] 토큰 또는 Chat ID 미설정');
+    console.log(text);
+    return null;
+  }
+
+  return tgRequest('sendMessage', {
+    chat_id: TELEGRAM_CHAT_ID,
+    text: text,
+    parse_mode: 'Markdown',
+    disable_web_page_preview: true,
+    ...extra
+  });
+}
+
+async function drainTelegramOffset() {
+  const res = await tgRequest('getUpdates', { offset: -1, limit: 1, timeout: 0 });
+  if (res && res.ok && Array.isArray(res.result) && res.result.length > 0) {
+    return res.result[res.result.length - 1].update_id + 1;
+  }
+  return 0;
+}
+
+async function waitAndCheckAck(offset, ackData, waitSeconds = 5) {
+  const res = await tgRequest('getUpdates', {
+    offset: offset || undefined,
+    timeout: waitSeconds,
+    allowed_updates: ['callback_query', 'message']
+  });
+  if (!res) {
+    await new Promise(r => setTimeout(r, waitSeconds * 1000));
+    return { acknowledged: false, nextOffset: offset };
+  }
+  let nextOffset = offset;
+  let acknowledged = false;
+
+  if (res && res.ok && Array.isArray(res.result)) {
+    for (const u of res.result) {
+      nextOffset = u.update_id + 1;
+      const cb = u.callback_query;
+      if (cb && String(cb.message?.chat?.id || cb.from?.id || '') === String(TELEGRAM_CHAT_ID)) {
+        if (cb.data === ackData || (cb.data || '').startsWith('ack_')) {
+          await tgRequest('answerCallbackQuery', {
+            callback_query_id: cb.id,
+            text: '확인이 완료되어 알림을 중지합니다.'
+          });
+          acknowledged = true;
+        }
+      }
+      const msg = u.message;
+      if (msg && String(msg.chat?.id || '') === String(TELEGRAM_CHAT_ID)) {
+        const txt = (msg.text || '').trim().toLowerCase();
+        if (txt === '확인' || txt === '/확인' || txt === 'ok' || txt === 'stop') {
+          acknowledged = true;
+        }
+      }
+    }
+  }
+  return { acknowledged, nextOffset };
+}
+
+async function sendUrgentSpecialAlerts(specialItems) {
+  if (!TELEGRAM_TOKEN || !TELEGRAM_CHAT_ID || specialItems.length === 0) return;
+
+  const runId = Date.now().toString(36);
+  const ackData = `ack_${runId}`;
+  const maxAttempts = 36; // 5초 간격 최대 3분 (GitHub Actions 5분 제한 내 안전 종료)
+  let offset = await drainTelegramOffset();
+
+  const header = `🚨🚨 [지정 작성자 새 글 긴급 알림] (${specialItems.length}건)\n━━━━━━━━━━━━━━━━━━\n`;
+  let body = '';
+  specialItems.forEach((item, idx) => {
+    body += `${idx + 1}. [${item.boardName}] ${item.title}\n`;
+    body += `👤 작성자: ${item.writer} (${item.reason})\n`;
+    body += `🔗 [📱모바일](${item.mobileUrl}) / [💻PC](${item.pcUrl})\n\n`;
+  });
+
+  const replyMarkup = {
+    inline_keyboard: [[{ text: '✅ 확인 완료 (알림 중지)', callback_data: ackData }]]
+  };
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    await sendTelegramMessage(
+      `${header}${body}🔔 알림 #${attempt}/${maxAttempts} (확인 버튼 또는 "확인" 입력 시 중지)`,
+      { reply_markup: replyMarkup }
+    );
+
+    const { acknowledged, nextOffset } = await waitAndCheckAck(offset, ackData, 5);
+    offset = nextOffset;
+    if (acknowledged) {
+      await sendTelegramMessage('✅ 확인 완료! 지정 작성자 5초 반복 알림을 중지했습니다.');
+      console.log(`[TELEGRAM] 사용자 확인 완료 (${attempt}회차)`);
+      return;
+    }
+  }
+
+  await sendTelegramMessage('⏰ 최대 대기 시간(3분)이 지나 지정 작성자 반복 알림을 자동 종료합니다.');
+  console.log('[TELEGRAM] 3분 타임아웃으로 반복 알림 종료');
 }
 
 async function run() {
@@ -245,9 +350,13 @@ async function run() {
     saveLastSeenIds(lastSeenMap);
 
     const boardNames = Object.keys(boardMatches);
+    const specialItems = [];
     if (boardNames.length > 0) {
       for (const boardName of boardNames) {
         const items = boardMatches[boardName];
+        items.forEach(item => {
+          if (item.isSpecial) specialItems.push({ ...item, boardName });
+        });
         
         const hasSpecialInBoard = items.some(item => item.isSpecial);
         const headerIcon = filterConfig.isFilterMode 
@@ -268,6 +377,10 @@ async function run() {
         message += `━━━━━━━━━━━━━━━━━━`;
 
         await sendTelegramMessage(message);
+      }
+
+      if (specialItems.length > 0) {
+        await sendUrgentSpecialAlerts(specialItems);
       }
     } else {
       console.log('\n[INFO] 변동 사항 및 새 글이 없습니다.');
